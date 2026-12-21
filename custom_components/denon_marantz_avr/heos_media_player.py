@@ -13,12 +13,14 @@ see that integration for the full HEOS system experience).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import suppress
 from functools import reduce
 from operator import ior
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     ATTR_MEDIA_ENQUEUE,
@@ -35,6 +37,7 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.httpx_client import get_async_client
 from homeassistant.util.dt import utcnow
 from pyheos import (
     AddCriteriaType,
@@ -54,15 +57,27 @@ from pyheos import (
 from pyheos.util import mediauri as heos_source
 
 from .const import DOMAIN
+from .util import sanitize_image_url
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from homeassistant.core import HomeAssistant
 
     from .heos import HeosStreaming
 
 _LOGGER = logging.getLogger(__name__)
 
 BROWSE_ROOT = "heos://media"
+
+# HEOS returns large containers one page at a time. Request this many items
+# per page and stop after this many in total, to guard against a source that
+# ignores the requested range.
+_BROWSE_PAGE_SIZE = 100
+_BROWSE_MAX_ITEMS = 5000
+
+# Timeout (seconds) for the optional external folder-artwork lookup.
+_FOLDER_ART_TIMEOUT = 5.0
 
 BASE_SUPPORTED_FEATURES = (
     MediaPlayerEntityFeature.VOLUME_MUTE
@@ -127,6 +142,10 @@ class HeosStreamingPlayer(MediaPlayerEntity):
     _attr_media_content_type = MediaType.MUSIC
     _attr_media_image_remotely_accessible = True
     _attr_supported_features = BASE_SUPPORTED_FEATURES
+    # The AVR media player now offers everything this one does while a network
+    # source is selected, so this separate entity is only kept for existing
+    # setups: it is disabled by default on new installs.
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, streaming: HeosStreaming, device_id: str) -> None:
         """Initialize the streaming player."""
@@ -145,14 +164,39 @@ class HeosStreamingPlayer(MediaPlayerEntity):
             self._streaming.heos.add_on_disconnected(self._on_disconnected)
         )
 
-    async def _on_player_event(self, event: str) -> None:
+    @property
+    def streaming(self) -> HeosStreaming:
+        """Return the HEOS connection this player uses."""
+        return self._streaming
+
+    def attach(self, hass: HomeAssistant, entity_id: str) -> None:
+        """
+        Use this player headless, on behalf of another entity.
+
+        The AVR media player embeds one to offer HEOS playback (browse, play
+        media, favorites, transport) without a second entity. It forwards the
+        player events through ``process_player_event``.
+        """
+        self.hass = hass
+        self.entity_id = entity_id
+        self._update_attributes()
+
+    def process_player_event(self, event: str) -> None:
+        """Update the cached HEOS state after a player event."""
         if event == heos_const.EVENT_PLAYER_NOW_PLAYING_PROGRESS:
             self._media_position_updated_at = utcnow()
         self._update_attributes()
+
+    def process_connection_change(self) -> None:
+        """Update the cached HEOS state after a (re)connection."""
+        self._update_attributes()
+
+    async def _on_player_event(self, event: str) -> None:
+        self.process_player_event(event)
         self.async_write_ha_state()
 
     async def _on_connected(self) -> None:
-        self._update_attributes()
+        self.process_connection_change()
         self.async_write_ha_state()
 
     async def _on_disconnected(self) -> None:
@@ -235,7 +279,7 @@ class HeosStreamingPlayer(MediaPlayerEntity):
     @property
     def media_image_url(self) -> str | None:
         """Return the current cover-art URL."""
-        return self._player.now_playing_media.image_url or None
+        return sanitize_image_url(self._player.now_playing_media.image_url)
 
     @property
     def media_duration(self) -> int | None:
@@ -325,6 +369,21 @@ class HeosStreamingPlayer(MediaPlayerEntity):
             if not isinstance(media, MediaItem):
                 msg = f"Invalid media id: {media_id}"
                 raise HomeAssistantError(msg)
+            if media.type == HeosMediaType.CONTAINER and media.container_id is not None:
+                # Play a whole folder/container (e.g. a DLNA directory). HEOS
+                # enqueues the container by id; play_media() would refuse it
+                # when the folder is not individually flagged "playable". The
+                # default criteria (REPLACE_AND_PLAY) clears the queue and
+                # starts playback, matching the HEOS app's folder play.
+                await self._run(
+                    "play folder",
+                    self._player.add_to_queue(
+                        source_id=media.source_id,
+                        container_id=media.container_id,
+                        add_criteria=enqueue,
+                    ),
+                )
+                return
             await self._run("play media", self._player.play_media(media, enqueue))
             return
         if media_source.is_media_source_id(media_id):
@@ -363,17 +422,120 @@ class HeosStreamingPlayer(MediaPlayerEntity):
             media, _data = heos_source.from_media_uri(media_content_id)
             browse_media = _media_to_browse_media(media)
             with suppress(HeosError):
-                result = await self._streaming.heos.browse_media(media)
-                browse_media.children = [
-                    _media_to_browse_media(item)
-                    for item in result.items
+                items = [
+                    item
+                    for item in await self._browse_all_items(media)
                     if item.browsable or item.playable
                 ]
+                children = [_media_to_browse_media(item) for item in items]
+                browse_media.children = children
+                if self._streaming.folder_art_url:
+                    await self._fill_folder_art(browse_media, media, children, items)
             return browse_media
         if media_source.is_media_source_id(media_content_id):
             return await self._async_browse_media_source(media_content_id)
         msg = f"Unsupported media content id: {media_content_id}"
         raise HomeAssistantError(msg)
+
+    async def _browse_all_items(
+        self, media: MediaItem | MediaMusicSource
+    ) -> list[MediaItem]:
+        """
+        Browse a HEOS media item, following pagination.
+
+        HEOS returns large containers (e.g. big DLNA folders) one page at a
+        time, so keep requesting the next range until every reported item has
+        been retrieved. ``count`` is 0 when the source does not report a
+        total; paging then stops once a page returns nothing. A hard cap
+        guards against a source that ignores the requested range.
+        """
+        result = await self._streaming.heos.browse_media(media)
+        items: list[MediaItem] = list(result.items)
+        offset = result.returned
+        while (
+            result.returned > 0
+            and offset < _BROWSE_MAX_ITEMS
+            and (result.count == 0 or offset < result.count)
+        ):
+            result = await self._streaming.heos.browse_media(
+                media,
+                range_start=offset,
+                range_end=offset + _BROWSE_PAGE_SIZE - 1,
+            )
+            if result.returned == 0:
+                break
+            items.extend(result.items)
+            offset += result.returned
+        return items
+
+    async def _fill_folder_art(
+        self,
+        parent: BrowseMedia,
+        parent_media: MediaItem | MediaMusicSource,
+        children: list[BrowseMedia],
+        items: list[MediaItem],
+    ) -> None:
+        """
+        Fill missing container thumbnails from the external cover service.
+
+        Some sources (e.g. MiniDLNA folders) do not return artwork over HEOS
+        even when it exists on the server. When a cover-lookup service URL is
+        configured, resolve the browsed folder's and its child folders'
+        artwork by container id. Lookups run concurrently and fail silently.
+        """
+        targets: list[BrowseMedia] = []
+        container_ids: list[str] = []
+        if (
+            not parent.thumbnail
+            and isinstance(parent_media, MediaItem)
+            and parent_media.type == HeosMediaType.CONTAINER
+            and parent_media.container_id
+        ):
+            targets.append(parent)
+            container_ids.append(parent_media.container_id)
+        for child, item in zip(children, items, strict=True):
+            if (
+                not child.thumbnail
+                and item.type == HeosMediaType.CONTAINER
+                and item.container_id
+            ):
+                targets.append(child)
+                container_ids.append(item.container_id)
+        if not container_ids:
+            return
+        thumbnails = await asyncio.gather(
+            *(self._get_folder_thumbnail(cid) for cid in container_ids)
+        )
+        for target, thumbnail in zip(targets, thumbnails, strict=True):
+            if thumbnail:
+                target.thumbnail = thumbnail
+
+    async def _get_folder_thumbnail(self, container_id: str) -> str | None:
+        """Resolve a folder/container id to an artwork URL (best-effort)."""
+        base_url = self._streaming.folder_art_url
+        if not base_url:
+            return None
+        try:
+            response = await get_async_client(self.hass).get(
+                base_url,
+                params={"container_id": container_id},
+                timeout=_FOLDER_ART_TIMEOUT,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except (httpx.HTTPError, OSError, ValueError) as err:
+            _LOGGER.debug(
+                "Folder-art lookup failed: container_id=%r error=%r",
+                container_id,
+                err,
+            )
+            return None
+        if not isinstance(data, dict):
+            return None
+        thumbnail = data.get("thumbnail")
+        if isinstance(thumbnail, str) and thumbnail:
+            return thumbnail
+        return None
 
     async def _async_browse_root(self) -> BrowseMedia:
         heos = self._streaming.heos
@@ -430,7 +592,13 @@ def _media_to_browse_media(media: MediaItem | MediaMusicSource) -> BrowseMedia:
         can_play = False
     else:
         can_expand = media.browsable
-        can_play = media.playable
+        # A container (e.g. a DLNA folder or album) can be played as a whole
+        # even when HEOS does not flag the folder itself as "playable": it is
+        # enqueued by its container id. Offer a play action for any container
+        # that carries one, in addition to individually playable items.
+        can_play = media.playable or (
+            media.type == HeosMediaType.CONTAINER and media.container_id is not None
+        )
     return BrowseMedia(
         can_expand=can_expand,
         can_play=can_play,

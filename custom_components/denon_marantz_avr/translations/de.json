@@ -37,11 +37,15 @@
         "step": {
             "init": {
                 "data": {
+                    "folder_art_url": "URL des Ordner-Coverdienstes (optional)",
                     "show_all_sources": "Alle Quellen anzeigen",
                     "update_audyssey": "Audyssey-Einstellungen aktualisieren",
                     "use_telnet": "Telnet-Verbindung verwenden",
                     "zone2": "Zone 2 einrichten",
                     "zone3": "Zone 3 einrichten"
+                },
+                "data_description": {
+                    "folder_art_url": "Optionaler HTTP-Dienst, der Coverbilder für HEOS/DLNA-Ordner liefert, die keine bereitstellen (z. B. eine MiniDLNA-Cover-Suche). Leer lassen zum Deaktivieren."
                 },
                 "description": "Optionale Einstellungen angeben"
             }
@@ -84,6 +88,12 @@
             },
             "sound_mode": {
                 "name": "Klangmodus"
+            },
+            "smart_select": {
+                "name": "Smart Select"
+            },
+            "quick_select": {
+                "name": "Quick Select"
             }
         },
         "switch": {
@@ -116,6 +126,38 @@
         "media_player": {
             "streaming": {
                 "name": "HEOS-Streaming"
+            }
+        },
+        "sensor": {
+            "input_signal": {
+                "name": "Eingangssignal"
+            },
+            "active_speakers": {
+                "name": "Aktive Lautsprecher"
+            },
+            "audio_format": {
+                "name": "Audioformat"
+            },
+            "decoded_mode": {
+                "name": "Dekodiermodus"
+            },
+            "video_input": {
+                "name": "Videoeingang"
+            },
+            "video_signal": {
+                "name": "Videoausgang"
+            },
+            "hdr": {
+                "name": "HDR"
+            },
+            "allm": {
+                "name": "ALLM"
+            },
+            "qft": {
+                "name": "QFT"
+            },
+            "dirac_live": {
+                "name": "Dirac Live"
             }
         }
     },

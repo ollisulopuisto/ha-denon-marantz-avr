@@ -47,6 +47,12 @@
       },
       "sound_mode": {
         "default": "mdi:audio-video"
+      },
+      "smart_select": {
+        "default": "mdi:star-box-multiple"
+      },
+      "quick_select": {
+        "default": "mdi:star-box-multiple"
       }
     },
     "number": {
@@ -63,6 +69,38 @@
       },
       "recover_audio": {
         "default": "mdi:restart"
+      }
+    },
+    "sensor": {
+      "input_signal": {
+        "default": "mdi:surround-sound"
+      },
+      "active_speakers": {
+        "default": "mdi:speaker-multiple"
+      },
+      "audio_format": {
+        "default": "mdi:file-music"
+      },
+      "decoded_mode": {
+        "default": "mdi:waveform"
+      },
+      "video_input": {
+        "default": "mdi:import"
+      },
+      "video_signal": {
+        "default": "mdi:video-input-hdmi"
+      },
+      "hdr": {
+        "default": "mdi:hdr"
+      },
+      "allm": {
+        "default": "mdi:motion-play"
+      },
+      "qft": {
+        "default": "mdi:fast-forward"
+      },
+      "dirac_live": {
+        "default": "mdi:equalizer"
       }
     }
   },

@@ -8,10 +8,13 @@ speaker channel volume controls through Home Assistant number entities.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from denonavr.const import POWER_ON
+from denonavr.exceptions import DenonAvrError
 from homeassistant.components.number import NumberEntity
 
 from .const import (
@@ -19,9 +22,9 @@ from .const import (
     CHANNEL_VOLUME_STEP_DB,
     CV_TELNET_PORT,
     CV_TELNET_TIMEOUT,
+    DEFAULT_ENABLED_CHANNELS,
     MAX_CHANNEL_VOLUME_DB,
     MIN_CHANNEL_VOLUME_DB,
-    UNMAPPED_CHANNEL_CODES,
     ZONE_PREFIXES,
 )
 
@@ -31,13 +34,39 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _is_added(entity: object | None) -> bool:
+    """
+    Return True if the entity can write its state.
+
+    Entities disabled in the entity registry are never added to Home
+    Assistant, so they have no ``hass`` and must not write their state.
+    """
+    return (
+        entity is not None
+        and getattr(entity, "hass", None) is not None
+        and hasattr(entity, "async_write_ha_state")
+    )
+
+
 # Debounce window for coordinated receiver updates.
 # HA polls entities every 10 s; any entity calls within this window
 # after the first successful HTTP update are no-ops.
 _RECEIVER_UPDATE_DEBOUNCE_S: float = 5.0
 
-# Standard protocol offset (50 = 0.0 dB) used by Denon/Marantz receivers
-_DEFAULT_PROTOCOL_OFFSET: int = 50
+# The receiver only reports levels (CV) for the channels the current sound mode
+# and speaker preset use, and does not push the newly active channels when
+# either changes (e.g. Stereo -> DTS Neural:X). Re-ask with a single CV? over
+# the existing Telnet link, this long after the last change.
+_REQUERY_DELAY_S: float = 2.0
+# Time allowed for the receiver to answer a CV? re-query with all its lines.
+# Channels it did not report by then are no longer in use (e.g. Center and
+# Surrounds after switching back to Stereo) and become unavailable.
+_REQUERY_SETTLE_S: float = 1.0
+
+# HTTP endpoint that accepts the same raw command strings as Telnet. Used as a
+# fallback when the library's Telnet connection is not available.
+_APP_DIRECT_PATH = "/goform/formiPhoneAppDirect.xml?"
 
 
 class ChannelVolumeManager:
@@ -46,7 +75,10 @@ class ChannelVolumeManager:
 
     This class coordinates channel volume functionality by:
     - Creating and managing ChannelVolumeNumber entities
-    - Sending CV commands via a single persistent telnet connection
+    - Sending CV commands through the library's own Telnet connection (or the
+      HTTP AppDirect endpoint when Telnet is down) -- never a second Telnet
+      connection: the receiver only reliably supports a single Telnet client,
+      and an extra, unread connection fills its send buffers and can hang it
     - Receiving CV events via the library's persistent telnet connection
     - Preventing feedback loops using pending counters
     """
@@ -80,6 +112,9 @@ class ChannelVolumeManager:
         # None indicates value not yet received from receiver
         self.channel_volumes: dict[str, float | None] = dict.fromkeys(CHANNEL_MAP)
 
+        # Unknown channel codes already warned about (each is warned once)
+        self._unknown_channel_codes: set[str] = set()
+
         # Store entity references for updates
         # Populated during async_setup
         self.entities: dict[str, object] = {}
@@ -97,14 +132,12 @@ class ChannelVolumeManager:
         self._update_lock: asyncio.Lock = asyncio.Lock()
         self._last_receiver_update: float = 0.0
 
-        # Persistent telnet connection for CV commands.
-        # A single connection is reused across all CV commands instead of
-        # opening a fresh TCP connection per command (which could trigger
-        # rate-limiting on Denon/Marantz receivers).
-        # The lock serializes all telnet I/O to prevent concurrent use.
-        self._cv_reader: asyncio.StreamReader | None = None
-        self._cv_writer: asyncio.StreamWriter | None = None
-        self._cv_lock: asyncio.Lock = asyncio.Lock()
+        # Last seen sound mode (MS) / speaker preset (SP) and the pending
+        # delayed CV? re-query, see ``_layout_callback``.
+        self._last_layout: dict[str, str] = {}
+        self._requery_handle: asyncio.TimerHandle | None = None
+        # Channels reported since the last CV? re-query (None when idle).
+        self._query_reported: set[str] | None = None
 
     @property
     def is_receiver_powered_on(self) -> bool:
@@ -112,27 +145,10 @@ class ChannelVolumeManager:
         # Check if receiver power is ON
         return self.receiver.power == POWER_ON
 
-    async def _ensure_cv_connection(
-        self,
-    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """
-        Return the persistent CV telnet connection, reconnecting if needed.
-
-        Must be called with ``_cv_lock`` held.
-        """
-        if self._cv_writer is not None and not self._cv_writer.is_closing():
-            assert self._cv_reader is not None  # noqa: S101
-            return self._cv_reader, self._cv_writer
-
-        self._cv_reader, self._cv_writer = await asyncio.wait_for(
-            asyncio.open_connection(self.receiver.host, CV_TELNET_PORT),
-            timeout=CV_TELNET_TIMEOUT,
-        )
-        _LOGGER.debug(
-            "Opened persistent CV telnet connection to %s",
-            self.receiver.host,
-        )
-        return self._cv_reader, self._cv_writer
+    @property
+    def _telnet_ready(self) -> bool:
+        """Return True when the library's Telnet connection can be used."""
+        return bool(self.receiver.telnet_connected and self.receiver.telnet_healthy)
 
     async def async_send_cv_command(
         self,
@@ -142,46 +158,48 @@ class ChannelVolumeManager:
         """
         Send a channel volume command to the receiver.
 
-        Reuses the persistent telnet connection held by the manager.
-        On I/O error the connection is discarded; the next command will
-        reconnect automatically via ``_ensure_cv_connection``.
+        Goes through the library's existing Telnet connection when it is
+        healthy, otherwise through the HTTP AppDirect endpoint. No extra
+        Telnet connection is ever opened for this.
 
         Args:
-            channel: Channel code (FL, FR, C, SL, SR, SW)
+            channel: Channel code (FL, FR, C, SL, SR, SW, TML...)
             value: Volume in dB (-12.0 to +12.0)
 
         """
-        # Increment pending counter before sending
-        self.pending_counters[channel] += 1
-
         # Format CV command with zone prefix
         zone_prefix = ZONE_PREFIXES.get(self.zone, "")
         protocol_value = db_to_protocol(value)
-        command = f"{zone_prefix}CV{channel} {protocol_value}\r"
+        command = f"{zone_prefix}CV{channel} {protocol_value}"
 
-        async with self._cv_lock:
-            try:
-                _, writer = await self._ensure_cv_connection()
-                writer.write(command.encode("ascii"))
-                await writer.drain()
+        via_telnet = self._telnet_ready
+        if via_telnet:
+            # The receiver echoes the change back over Telnet; count it so the
+            # echo does not bounce the entity. Increment before sending, as
+            # the echo can arrive before the send call returns.
+            self.pending_counters[channel] += 1
 
-                _LOGGER.debug(
-                    "Sent CV command to %s: %s",
-                    self.receiver.host,
-                    command.strip(),
+        try:
+            if via_telnet:
+                await self.receiver.async_send_telnet_commands(command)
+            else:
+                await self.receiver.async_get_command(
+                    f"{_APP_DIRECT_PATH}{quote(command)}"
                 )
-
-            except (TimeoutError, OSError, ConnectionError):
-                _LOGGER.exception(
-                    "Failed to send CV command to %s for channel %s",
-                    self.receiver.host,
-                    channel,
-                )
-                # Decrement counter on error
+            _LOGGER.debug(
+                "Sent CV command to %s via %s: %s",
+                self.receiver.host,
+                "telnet" if via_telnet else "http",
+                command,
+            )
+        except (DenonAvrError, TimeoutError, OSError):
+            _LOGGER.exception(
+                "Failed to send CV command to %s for channel %s",
+                self.receiver.host,
+                channel,
+            )
+            if via_telnet:
                 self.pending_counters[channel] -= 1
-                # Discard the broken connection; next call will reconnect.
-                self._cv_writer = None
-                self._cv_reader = None
 
     def _cv_callback(
         self,
@@ -222,17 +240,14 @@ class ChannelVolumeManager:
             channel_code = parts[0]
             protocol_value = parts[1]
 
-            if channel_code in UNMAPPED_CHANNEL_CODES:
-                _LOGGER.debug("Ignoring CV event for unmapped channel %s", channel_code)
-                return
-
             # Validate channel code
             if channel_code not in CHANNEL_MAP:
-                _LOGGER.warning(
-                    "Unknown channel code in CV event: %s",
-                    channel_code,
-                )
+                self._log_unknown_channel(channel_code)
                 return
+
+            # Remember it answered a pending re-query (even if skipped below).
+            if self._query_reported is not None:
+                self._query_reported.add(channel_code)
 
             # Check pending counter
             if self.pending_counters[channel_code] > 0:
@@ -252,16 +267,15 @@ class ChannelVolumeManager:
             self.channel_volumes[channel_code] = db_value
 
             # Update entity if it exists
-            if channel_code in self.entities:
-                entity = self.entities[channel_code]
-                if hasattr(entity, "async_write_ha_state"):
-                    entity.async_write_ha_state()
-                    _LOGGER.debug(
-                        "Updated %s channel %s to %.1f dB",
-                        self.zone,
-                        channel_code,
-                        db_value,
-                    )
+            entity = self.entities.get(channel_code)
+            if _is_added(entity):
+                entity.async_write_ha_state()
+                _LOGGER.debug(
+                    "Updated %s channel %s to %.1f dB",
+                    self.zone,
+                    channel_code,
+                    db_value,
+                )
 
         except (ValueError, IndexError) as err:
             _LOGGER.warning(
@@ -308,10 +322,12 @@ class ChannelVolumeManager:
                     current_power,
                 )
                 self._last_power_state = current_power
+                if current_power == POWER_ON:
+                    self._schedule_requery()
 
                 # Update all channel entities to reflect new availability
                 for entity in self.entities.values():
-                    if hasattr(entity, "async_schedule_update_ha_state"):
+                    if _is_added(entity):
                         entity.async_schedule_update_ha_state(force_refresh=True)
 
         except Exception:
@@ -322,6 +338,77 @@ class ChannelVolumeManager:
                 parameter,
             )
 
+    def _log_unknown_channel(self, channel_code: str) -> None:
+        """Warn once about a channel code outside the protocol, then debug."""
+        if channel_code in self._unknown_channel_codes:
+            _LOGGER.debug("Ignoring CV event for channel %s", channel_code)
+            return
+        self._unknown_channel_codes.add(channel_code)
+        _LOGGER.warning(
+            "Unknown channel code in CV event: %s (next ones logged at debug level)",
+            channel_code,
+        )
+
+    def _layout_callback(self, zone: str, event: str, parameter: str) -> None:
+        """
+        Re-query the channel levels when the sound mode or speaker preset changes.
+
+        Only a real change triggers it (the receiver repeats some events), and
+        the sound mode only matters for the zone it belongs to.
+        """
+        if event == "MS" and zone not in (self.zone, "ALL_ZONES"):
+            return
+        value = parameter.strip()
+        if self._last_layout.get(event) == value:
+            return
+        self._last_layout[event] = value
+        self._schedule_requery()
+
+    def _schedule_requery(self) -> None:
+        """(Re)arm a single delayed CV? re-query, coalescing bursts."""
+        if self._requery_handle is not None:
+            self._requery_handle.cancel()
+        self._requery_handle = self.hass.loop.call_later(
+            _REQUERY_DELAY_S, self._fire_requery
+        )
+
+    def _fire_requery(self) -> None:
+        self._requery_handle = None
+        self.hass.async_create_task(self._async_requery_levels())
+
+    async def _async_requery_levels(self) -> None:
+        """Send CV? over the library's Telnet link; answers reach _cv_callback."""
+        if not self._telnet_ready or not self.is_receiver_powered_on:
+            return
+        zone_prefix = ZONE_PREFIXES.get(self.zone, "")
+        self._query_reported = set()
+        try:
+            await self.receiver.async_send_telnet_commands(f"{zone_prefix}CV?")
+            await asyncio.sleep(_REQUERY_SETTLE_S)
+        except (DenonAvrError, TimeoutError, OSError) as err:
+            _LOGGER.debug(
+                "CV re-query failed for %s zone %s: %s",
+                self.receiver.host,
+                self.zone,
+                err,
+            )
+            return
+        finally:
+            reported, self._query_reported = self._query_reported, None
+        # The receiver only reports the channels the current sound mode uses.
+        # Drop the others so they show as unavailable instead of keeping a
+        # stale level -- but only if it actually answered.
+        if not reported:
+            return
+        for channel, level in self.channel_volumes.items():
+            if channel in reported or level is None:
+                continue
+            self.channel_volumes[channel] = None
+            self.pending_counters[channel] = 0
+            entity = self.entities.get(channel)
+            if _is_added(entity):
+                entity.async_write_ha_state()
+
     async def _get_supported_channels(self) -> list[str]:
         """
         Get all standard channels.
@@ -331,7 +418,8 @@ class ChannelVolumeManager:
         for each channel.
 
         Returns:
-            List of all standard channel codes (FL, FR, C, SL, SR, SW)
+            List of all protocol channel codes (only the common ones are
+            enabled by default, see DEFAULT_ENABLED_CHANNELS)
 
         """
         _LOGGER.debug(
@@ -342,102 +430,91 @@ class ChannelVolumeManager:
         return list(CHANNEL_MAP.keys())
 
     async def _query_initial_values(self) -> None:
-        """Query receiver for initial channel values to determine availability."""
-        # Expected parts count for CV response
-        expected_parts = 2
+        """
+        Ask the receiver for the current channel levels.
 
-        # Build CV? query command with zone prefix
+        With the library's Telnet connection up, ``CV?`` is sent through it:
+        the receiver answers with ``CV..`` events that reach ``_cv_callback``,
+        exactly like any other level change. Only when Telnet is disabled is a
+        short-lived connection opened, read once and closed straight away --
+        nothing is ever left open and unread on the receiver.
+        """
         zone_prefix = ZONE_PREFIXES.get(self.zone, "")
-        query_command = f"{zone_prefix}CV?\r"
+        query_command = f"{zone_prefix}CV?"
 
-        async with self._cv_lock:
+        if self._telnet_ready:
             try:
-                reader, writer = await self._ensure_cv_connection()
-
-                # Send CV? query
-                writer.write(query_command.encode("ascii"))
-                await writer.drain()
-
-                # Read response with timeout
-                response_data = await asyncio.wait_for(
-                    reader.read(4096),
-                    timeout=CV_TELNET_TIMEOUT,
-                )
-                response = response_data.decode("ascii", errors="replace")
-
-                # Parse response and update channel values
-                # Response format: "CVFL 50\rCVFR 50\rCVC 48\r"
-                for raw_line in response.split("\r"):
-                    parsed_line = raw_line.strip()
-                    if not parsed_line:
-                        continue
-
-                    # Remove zone prefix if present
-                    if parsed_line.startswith(zone_prefix + "CV"):
-                        # Remove zone prefix and "CV"
-                        parsed_line = parsed_line[len(zone_prefix) + 2 :]
-                    elif parsed_line.startswith("CV"):
-                        parsed_line = parsed_line[2:]  # Remove "CV"
-                    else:
-                        continue
-
-                    # Parse "FL 50" or "FR 535"
-                    parts = parsed_line.split()
-                    if len(parts) >= expected_parts:
-                        channel_code = parts[0]
-                        protocol_value = parts[1]
-
-                        if channel_code in self.channel_volumes:
-                            try:
-                                db_value = protocol_to_db(protocol_value)
-                                self.channel_volumes[channel_code] = db_value
-                                _LOGGER.debug(
-                                    "Initial value for %s channel %s: %.1f dB",
-                                    self.zone,
-                                    channel_code,
-                                    db_value,
-                                )
-                            except (ValueError, IndexError) as err:
-                                _LOGGER.warning(
-                                    "Failed to parse initial CV value '%s' for "
-                                    "channel %s: %s",
-                                    protocol_value,
-                                    channel_code,
-                                    err,
-                                )
-
-                # Log which channels are available
-                available_channels = [
-                    ch for ch, val in self.channel_volumes.items() if val is not None
-                ]
-                if available_channels:
-                    _LOGGER.info(
-                        "Active channels for %s zone %s: %s",
-                        self.receiver.host,
-                        self.zone,
-                        ", ".join(available_channels),
-                    )
-                else:
-                    # Normal when the current sound mode uses only some
-                    # channels (e.g. 2.0 stereo reports only Front L/R): the
-                    # other channels populate later via CV telnet callbacks.
-                    _LOGGER.debug(
-                        "No channel levels reported yet for %s zone %s; "
-                        "they will appear as the receiver reports them",
-                        self.receiver.host,
-                        self.zone,
-                    )
-
-            except (TimeoutError, OSError, ConnectionError) as err:
-                _LOGGER.warning(
-                    "Failed to query initial channel values for %s zone %s: %s",
+                await self.receiver.async_send_telnet_commands(query_command)
+            except (DenonAvrError, TimeoutError, OSError) as err:
+                _LOGGER.debug(
+                    "Initial CV query over telnet failed for %s zone %s: %s",
                     self.receiver.host,
                     self.zone,
                     err,
                 )
-                # Discard the broken connection; next call will reconnect.
-                self._cv_writer = None
-                self._cv_reader = None
+            return
+
+        response = await self._async_query_short_lived(query_command)
+        if response is not None:
+            self._apply_cv_response(response)
+
+    async def _async_query_short_lived(self, command: str) -> str | None:
+        """Send one query on a temporary Telnet connection and close it."""
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self.receiver.host, CV_TELNET_PORT),
+                timeout=CV_TELNET_TIMEOUT,
+            )
+        except (TimeoutError, OSError) as err:
+            _LOGGER.warning(
+                "Failed to query initial channel values for %s zone %s: %s",
+                self.receiver.host,
+                self.zone,
+                err,
+            )
+            return None
+        try:
+            writer.write(f"{command}\r".encode("ascii"))
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(4096), timeout=CV_TELNET_TIMEOUT)
+        except (TimeoutError, OSError) as err:
+            _LOGGER.warning(
+                "Failed to query initial channel values for %s zone %s: %s",
+                self.receiver.host,
+                self.zone,
+                err,
+            )
+            return None
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+        return data.decode("ascii", errors="replace")
+
+    def _apply_cv_response(self, response: str) -> None:
+        """Parse a raw ``CV?`` reply (CR-separated ``CVFL 50`` lines) into levels."""
+        expected_parts = 2
+        zone_prefix = ZONE_PREFIXES.get(self.zone, "")
+        for raw_line in response.split("\r"):
+            parsed_line = raw_line.strip()
+            if parsed_line.startswith(zone_prefix + "CV"):
+                parsed_line = parsed_line[len(zone_prefix) + 2 :]
+            elif parsed_line.startswith("CV"):
+                parsed_line = parsed_line[2:]
+            else:
+                continue
+            parts = parsed_line.split()
+            if len(parts) < expected_parts or parts[0] not in self.channel_volumes:
+                continue
+            try:
+                self.channel_volumes[parts[0]] = protocol_to_db(parts[1])
+            except (ValueError, IndexError) as err:
+                _LOGGER.warning(
+                    "Failed to parse initial CV value '%s' for channel %s: %s",
+                    parts[1],
+                    parts[0],
+                    err,
+                )
 
     async def async_setup(
         self,
@@ -529,6 +606,18 @@ class ChannelVolumeManager:
                 self.zone,
             )
 
+        # Re-query the levels when the sound mode / speaker preset changes.
+        try:
+            if hasattr(self.receiver, "register_callback"):
+                self.receiver.register_callback("MS", self._layout_callback)
+                self.receiver.register_callback("SP", self._layout_callback)
+        except Exception:
+            _LOGGER.exception(
+                "Failed to register layout callbacks for %s zone %s",
+                self.receiver.host,
+                self.zone,
+            )
+
         # Query initial channel values to determine availability
         await self._query_initial_values()
 
@@ -582,53 +671,8 @@ class ChannelVolumeManager:
                     )
                 self.receiver_available = False
 
-    async def async_close(self) -> None:
-        """
-        Close the persistent CV telnet connection idempotently.
 
-        Safe to call multiple times; subsequent calls are no-ops once the
-        connection has already been closed.
-        """
-        async with self._cv_lock:
-            if self._cv_writer is None:
-                return
-            try:
-                self._cv_writer.close()
-                await self._cv_writer.wait_closed()
-            except OSError:
-                _LOGGER.debug(
-                    "Error closing CV telnet connection to %s",
-                    self.receiver.host,
-                )
-            except Exception:  # noqa: BLE001
-                _LOGGER.debug(
-                    "Unexpected error closing CV telnet connection to %s",
-                    self.receiver.host,
-                )
-            finally:
-                self._cv_writer = None
-                self._cv_reader = None
-
-
-# Performance optimization: Precomputed bidirectional lookup tables for standard
-# channel volume conversions (offset=50, -12.0 dB to +12.0 dB in 0.5 dB steps).
-# There are only 49 valid discrete steps. Precomputing these enables O(1) dictionary
-# lookups instead of repeated string formatting, modulo checks, and float division
-# on high-frequency Telnet CV event callbacks and channel volume changes.
-_DB_TO_PROTOCOL: dict[float, str] = {
-    round(i * 0.5, 1): (
-        str(int(i * 0.5) + _DEFAULT_PROTOCOL_OFFSET)
-        if i % 2 == 0
-        else str(int((round(i * 0.5, 1) + _DEFAULT_PROTOCOL_OFFSET) * 10))
-    )
-    for i in range(-24, 25)
-}
-_PROTOCOL_TO_DB: dict[str, float] = {proto: db for db, proto in _DB_TO_PROTOCOL.items()}
-
-
-def protocol_to_db(
-    protocol_value: str, offset: int = _DEFAULT_PROTOCOL_OFFSET
-) -> float:
+def protocol_to_db(protocol_value: str, offset: int = 50) -> float:
     """
     Convert protocol value to dB.
 
@@ -646,25 +690,19 @@ def protocol_to_db(
         "38" → -12.0 dB
 
     """
-    # Fast path: O(1) lookup for standard offset (offset=50)
-    cleaned = protocol_value.strip()
-    if offset == _DEFAULT_PROTOCOL_OFFSET:
-        fast_val = _PROTOCOL_TO_DB.get(cleaned)
-        if fast_val is not None:
-            return fast_val
-
     # Length for 3-digit half-dB step values
     half_db_length = 3
 
-    raw = int(cleaned)
-    if len(cleaned) == half_db_length:
+    protocol_value = protocol_value.strip()
+    raw = int(protocol_value)
+    if len(protocol_value) == half_db_length:
         # 3-digit: half dB step
         return raw / 10 - offset
     # 2-digit: whole dB step
     return float(raw - offset)
 
 
-def db_to_protocol(db_value: float, offset: int = _DEFAULT_PROTOCOL_OFFSET) -> str:
+def db_to_protocol(db_value: float, offset: int = 50) -> str:
     """
     Convert dB to protocol value.
 
@@ -682,12 +720,6 @@ def db_to_protocol(db_value: float, offset: int = _DEFAULT_PROTOCOL_OFFSET) -> s
         -12.0 → "38"
 
     """
-    # Fast path: O(1) lookup for standard offset (offset=50)
-    if offset == _DEFAULT_PROTOCOL_OFFSET:
-        fast_val = _DB_TO_PROTOCOL.get(db_value)
-        if fast_val is not None:
-            return fast_val
-
     if db_value % 1 == 0:
         # Whole dB: 2-digit string
         return str(int(db_value) + offset)
@@ -721,7 +753,7 @@ class ChannelVolumeNumber(NumberEntity):
 
         Args:
             manager: ChannelVolumeManager instance for command sending
-            channel: Channel code (FL, FR, C, SL, SR, SW)
+            channel: Channel code (FL, FR, C, SL, SR, SW, TML...)
             zone: Zone name (Main, Zone2, or Zone3)
             device_info: Device information for entity registration
             unique_id_base: Base unique ID for entity generation
@@ -750,8 +782,12 @@ class ChannelVolumeNumber(NumberEntity):
         self._attr_unique_id = f"{unique_id_base}{zone_suffix}_{channel_name}_volume"
         self._attr_device_info = device_info
 
+        # Extra subwoofers, surround back, height and Atmos channels only
+        # matter for some speaker layouts: the user enables the ones they use.
+        self._attr_entity_registry_enabled_default = channel in DEFAULT_ENABLED_CHANNELS
+
         # Set icon based on channel type
-        if channel == "SW":
+        if channel.startswith("SW"):
             self._attr_icon = "mdi:smoke-detector"
         else:
             self._attr_icon = "mdi:speaker"
@@ -785,15 +821,6 @@ class ChannelVolumeNumber(NumberEntity):
         issuing an independent HTTP request.
         """
         await self._manager.async_update_receiver()
-
-    async def async_will_remove_from_hass(self) -> None:
-        """
-        Close the persistent CV telnet connection when this entity is unloaded.
-
-        All channel entities share one manager; the first removal closes the
-        connection and subsequent calls are no-ops (``async_close`` is idempotent).
-        """
-        await self._manager.async_close()
 
     @property
     def native_value(self) -> float | None:

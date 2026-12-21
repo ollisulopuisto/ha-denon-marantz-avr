@@ -11,6 +11,7 @@ PLATFORMS = [
     Platform.NUMBER,
     Platform.BUTTON,
     Platform.SELECT,
+    Platform.SENSOR,
     Platform.SWITCH,
 ]
 
@@ -22,6 +23,7 @@ CONF_MANUFACTURER = "manufacturer"
 CONF_SERIAL_NUMBER = "serial_number"
 CONF_UPDATE_AUDYSSEY = "update_audyssey"
 CONF_USE_TELNET = "use_telnet"
+CONF_FOLDER_ART_URL = "folder_art_url"
 
 DEFAULT_SHOW_SOURCES = False
 DEFAULT_TIMEOUT = 5
@@ -29,6 +31,7 @@ DEFAULT_ZONE2 = False
 DEFAULT_ZONE3 = False
 DEFAULT_UPDATE_AUDYSSEY = False
 DEFAULT_USE_TELNET = False
+DEFAULT_FOLDER_ART_URL = ""
 
 # Channel volume constants
 CHANNEL_MAP = {
@@ -38,12 +41,40 @@ CHANNEL_MAP = {
     "SL": "Surround Left",
     "SR": "Surround Right",
     "SW": "Subwoofer",
+    "SW2": "Subwoofer 2",
+    "SW3": "Subwoofer 3",
+    "SW4": "Subwoofer 4",
+    "SB": "Surround Back",
+    "SBL": "Surround Back Left",
+    "SBR": "Surround Back Right",
+    "FHL": "Front Height Left",
+    "FHR": "Front Height Right",
+    "FWL": "Front Wide Left",
+    "FWR": "Front Wide Right",
+    "TFL": "Top Front Left",
+    "TFR": "Top Front Right",
+    "TML": "Top Middle Left",
+    "TMR": "Top Middle Right",
+    "TRL": "Top Rear Left",
+    "TRR": "Top Rear Right",
+    "RHL": "Rear Height Left",
+    "RHR": "Rear Height Right",
+    "FDL": "Front Dolby Left",
+    "FDR": "Front Dolby Right",
+    "SDL": "Surround Dolby Left",
+    "SDR": "Surround Dolby Right",
+    "BDL": "Back Dolby Left",
+    "BDR": "Back Dolby Right",
+    "SHL": "Surround Height Left",
+    "SHR": "Surround Height Right",
+    "TS": "Top Surround",
+    "CH": "Center Height",
 }
 
-# Channels the AVR-4520 reports in CV events but has no entity for
-UNMAPPED_CHANNEL_CODES = frozenset(
-    {"SBL", "SBR", "SB", "FHL", "FHR", "FWL", "FWR", "SW2"}
-)
+# Channels whose entities are enabled by default. The others (extra
+# subwoofers, surround back, height, wide and Atmos channels) are created
+# disabled: enable the ones your speaker layout uses.
+DEFAULT_ENABLED_CHANNELS = frozenset({"FL", "FR", "C", "SL", "SR", "SW"})
 
 # Protocol value to dB conversion
 # Protocol: 38-62 (integer), Display: -12.0 to +12.0 dB (float)
@@ -70,16 +101,15 @@ DEFAULT_POWER_OFF_DELAY = 5
 DEFAULT_POWER_ON_DELAY = 12
 ECO_MODE_OPTIONS = ["Off", "Auto", "On"]
 
-# Telnet events that affect Audyssey, Eco, Sound Mode, and receiver settings
-# managed by DenonControlsCoordinator. Only subscribing to these prevents
-# wasteful entity state writes and re-renders during high-frequency stream progress
-# (NSE/NS/HD), master volume (MV), or channel volume (CV) events.
-CONTROLS_TELNET_EVENTS: frozenset[str] = frozenset(
-    {"BT", "ECO", "MS", "PS", "SLP", "SP"}
-)
-
 # Speaker preset slots (the receiver exposes presets 1 and 2)
 SPEAKER_PRESET_OPTIONS = ["1", "2"]
+
+# Smart Select (Marantz) / Quick Select (Denon) preset recall, via the direct
+# HTTP command endpoint. Marantz units expose 4 presets, Denon up to 5.
+SMART_SELECT_COMMAND = "/goform/formiPhoneAppDirect.xml?MSSMART{number}"
+QUICK_SELECT_COMMAND = "/goform/formiPhoneAppDirect.xml?MSQUICK{number}"
+MARANTZ_SMART_SELECT_COUNT = 4
+DENON_QUICK_SELECT_COUNT = 5
 
 # Sound-mode categories ("genre") on the web API. The receiver reports the
 # current category as a 1-based number; these are its labels in that order.

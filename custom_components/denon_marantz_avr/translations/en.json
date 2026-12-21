@@ -37,11 +37,15 @@
         "step": {
             "init": {
                 "data": {
+                    "folder_art_url": "Folder artwork service URL (optional)",
                     "show_all_sources": "Show all sources",
                     "update_audyssey": "Update Audyssey settings",
                     "use_telnet": "Use Telnet connection",
                     "zone2": "Set up Zone 2",
                     "zone3": "Set up Zone 3"
+                },
+                "data_description": {
+                    "folder_art_url": "Optional HTTP service that returns folder artwork for HEOS/DLNA folders that don't provide it (e.g. a MiniDLNA cover lookup). Leave empty to disable."
                 },
                 "description": "Specify optional settings"
             }
@@ -84,6 +88,12 @@
             },
             "sound_mode": {
                 "name": "Sound mode"
+            },
+            "smart_select": {
+                "name": "Smart Select"
+            },
+            "quick_select": {
+                "name": "Quick Select"
             }
         },
         "switch": {
@@ -116,6 +126,38 @@
         "media_player": {
             "streaming": {
                 "name": "HEOS streaming"
+            }
+        },
+        "sensor": {
+            "input_signal": {
+                "name": "Input signal"
+            },
+            "active_speakers": {
+                "name": "Active speakers"
+            },
+            "audio_format": {
+                "name": "Audio format"
+            },
+            "decoded_mode": {
+                "name": "Decoded mode"
+            },
+            "video_input": {
+                "name": "Video input"
+            },
+            "video_signal": {
+                "name": "Video output"
+            },
+            "hdr": {
+                "name": "HDR"
+            },
+            "allm": {
+                "name": "ALLM"
+            },
+            "qft": {
+                "name": "QFT"
+            },
+            "dirac_live": {
+                "name": "Dirac Live"
             }
         }
     },

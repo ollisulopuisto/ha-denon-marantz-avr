@@ -37,11 +37,15 @@
         "step": {
             "init": {
                 "data": {
+                    "folder_art_url": "URL del servicio de carátulas de carpeta (opcional)",
                     "show_all_sources": "Mostrar todas las fuentes",
                     "update_audyssey": "Actualizar configuración de Audyssey",
                     "use_telnet": "Usar conexión Telnet",
                     "zone2": "Configurar Zona 2",
                     "zone3": "Configurar Zona 3"
+                },
+                "data_description": {
+                    "folder_art_url": "Servicio HTTP opcional que devuelve la carátula de las carpetas HEOS/DLNA que no la proporcionan (p. ej. una búsqueda de carátulas de MiniDLNA). Déjalo vacío para desactivar."
                 },
                 "description": "Especificar configuraciones opcionales"
             }
@@ -84,6 +88,12 @@
             },
             "sound_mode": {
                 "name": "Modo de sonido"
+            },
+            "smart_select": {
+                "name": "Smart Select"
+            },
+            "quick_select": {
+                "name": "Quick Select"
             }
         },
         "switch": {
@@ -116,6 +126,38 @@
         "media_player": {
             "streaming": {
                 "name": "Streaming HEOS"
+            }
+        },
+        "sensor": {
+            "input_signal": {
+                "name": "Señal de entrada"
+            },
+            "active_speakers": {
+                "name": "Altavoces activos"
+            },
+            "audio_format": {
+                "name": "Formato de audio"
+            },
+            "decoded_mode": {
+                "name": "Modo de decodificación"
+            },
+            "video_input": {
+                "name": "Entrada de vídeo"
+            },
+            "video_signal": {
+                "name": "Salida de vídeo"
+            },
+            "hdr": {
+                "name": "HDR"
+            },
+            "allm": {
+                "name": "ALLM"
+            },
+            "qft": {
+                "name": "QFT"
+            },
+            "dirac_live": {
+                "name": "Dirac Live"
             }
         }
     },
